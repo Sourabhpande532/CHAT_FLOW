@@ -536,6 +536,10 @@
   font-weight: 500;
 }
 
+.status-text.offline {
+  color: var(--color-muted);
+}
+
 /* ─────────────── Empty State (No Chat Selected) ─────────────── */
 .chat-empty-state {
   flex: 1;

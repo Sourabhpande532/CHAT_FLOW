@@ -34,6 +34,14 @@ router.post("/register", async (req, res) => {
     const hashedPassword = await bcrypt.hash(password, salt);
     const user = new User({ username: rawUsername, password: hashedPassword });
     await user.save();
+    const io = req.app.get("io");
+    if (io) {
+      io.emit("user_registered", {
+        _id: user._id,
+        username: user.username,
+        createdAt: user.createdAt,
+      });
+    }
     const token = jwt.sign({ id: user._id }, JWT_SECRET, { expiresIn: "6h" });
     res.status(201).json({
       success: true,

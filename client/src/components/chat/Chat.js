@@ -20,6 +20,14 @@ const loadCachedContacts = (currentUsername) => {
   }
 };
 
+const saveCachedContacts = (list) => {
+  try {
+    localStorage.setItem(CONTACTS_CACHE_KEY, JSON.stringify(list));
+  } catch {
+    /* ignore storage errors */
+  }
+};
+
 const formatShortTime = (dateValue) => {
   if (!dateValue) return "";
   const d = new Date(dateValue);
@@ -47,11 +55,19 @@ const Chat = ({ user, setUser, onLogout, onNavigateHome }) => {
   const [unreadCounts, setUnreadCounts] = useState({});
   const [lastMessages, setLastMessages] = useState({});
   const [isConnected, setIsConnected] = useState(true);
+  const [onlineUsers, setOnlineUsers] = useState([]);
 
   const messagesEndRef = useRef(null);
   const emojiPickerRef = useRef(null);
   const emojiButtonRef = useRef(null);
   const messageInputRef = useRef(null);
+  const usersRef = useRef(users);
+  usersRef.current = users;
+  const usersRequestIdRef = useRef(0);
+  const latestResolvedUsersRequestIdRef = useRef(0);
+  const realtimeContactsRef = useRef(new Map());
+  const isMountedRef = useRef(true);
+  const hasConnectedOnceRef = useRef(false);
 
   // B3 fix: socket in a ref — created once, never re-created on re-render
   const socketRef = useRef(null);
@@ -69,21 +85,30 @@ const Chat = ({ user, setUser, onLogout, onNavigateHome }) => {
 
   // Disconnect socket cleanly when Chat component unmounts
   useEffect(() => {
+    isMountedRef.current = true;
     const activeSocket = socketRef.current;
     if (!activeSocket) return;
 
+    if (!activeSocket.connected) {
+      activeSocket.connect();
+    }
+
     const handleConnect = () => setIsConnected(true);
-    const handleDisconnect = () => setIsConnected(false);
+    const handleDisconnect = () => {
+      setIsConnected(false);
+      setOnlineUsers([]);
+      setTypingUser(null);
+    };
 
     activeSocket.on("connect", handleConnect);
     activeSocket.on("disconnect", handleDisconnect);
 
     return () => {
+      isMountedRef.current = false;
       activeSocket.off("connect", handleConnect);
       activeSocket.off("disconnect", handleDisconnect);
       if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
       activeSocket.disconnect();
-      socketRef.current = null;
     };
   }, []);
 
@@ -124,9 +149,85 @@ const Chat = ({ user, setUser, onLogout, onNavigateHome }) => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [message]);
 
+  const refreshUsers = useCallback(async () => {
+    const requestId = ++usersRequestIdRef.current;
+    try {
+      const res = await API.get("/users", {
+        params: { currentUser: user.username },
+      });
+      if (
+        isMountedRef.current &&
+        requestId > latestResolvedUsersRequestIdRef.current &&
+        Array.isArray(res.data)
+      ) {
+        latestResolvedUsersRequestIdRef.current = requestId;
+        const merged = res.data.filter(
+          (u) => u && u.username && u.username !== user.username,
+        );
+        realtimeContactsRef.current.forEach((rtContact, uname) => {
+          if (merged.some((u) => u.username === uname)) {
+            realtimeContactsRef.current.delete(uname);
+          } else {
+            merged.push(rtContact);
+          }
+        });
+        setUsers(merged);
+        saveCachedContacts(merged);
+      }
+    } catch (err) {
+      /* preserve cached contacts on transient network error */
+    } finally {
+      if (isMountedRef.current) {
+        setLoadingUsers(false);
+      }
+    }
+  }, [user.username]);
+
+  const upsertContact = useCallback(
+    (contact) => {
+      const username =
+        typeof contact?.username === "string" ? contact.username.trim() : "";
+      if (!username || username === user.username) return;
+
+      const normalizedContact = {
+        _id: contact._id || username,
+        username,
+        ...(contact.createdAt ? { createdAt: contact.createdAt } : {}),
+      };
+      realtimeContactsRef.current.set(username, normalizedContact);
+
+      setUsers((prev) => {
+        const existingIdx = prev.findIndex((u) => u?.username === username);
+        if (existingIdx !== -1) {
+          const existing = prev[existingIdx];
+          const hasBetterId =
+            contact._id &&
+            contact._id !== username &&
+            (!existing._id || existing._id === username);
+          if (!hasBetterId) return prev;
+
+          const updated = [...prev];
+          updated[existingIdx] = {
+            ...existing,
+            _id: contact._id,
+            ...(contact.createdAt ? { createdAt: contact.createdAt } : {}),
+          };
+          saveCachedContacts(updated);
+          return updated;
+        }
+
+        const next = [...prev, normalizedContact];
+        saveCachedContacts(next);
+        return next;
+      });
+      setLoadingUsers(false);
+    },
+    [user.username],
+  );
+
   // Fetch contacts once per logged-in user (stale-while-revalidate with cache)
   useEffect(() => {
-    let isMounted = true;
+    realtimeContactsRef.current.clear();
     const cached = loadCachedContacts(user?.username);
     if (cached && cached.length > 0) {
       setUsers(cached);
@@ -135,34 +236,68 @@ const Chat = ({ user, setUser, onLogout, onNavigateHome }) => {
       setLoadingUsers(true);
     }
 
-    const fetchUsers = async () => {
-      try {
-        const res = await API.get("/users", {
-          params: { currentUser: user.username },
-        });
-        if (isMounted && Array.isArray(res.data)) {
-          setUsers(res.data);
-          try {
-            localStorage.setItem(CONTACTS_CACHE_KEY, JSON.stringify(res.data));
-          } catch {
-            /* ignore storage errors */
-          }
-        }
-      } catch (err) {
-        /* preserve cached contacts on transient network error */
-      } finally {
-        if (isMounted) {
-          setLoadingUsers(false);
-        }
+    refreshUsers();
+  }, [user.username, refreshUsers]);
+
+  // Register logged-in user presence and listen for online users & new registrations
+  useEffect(() => {
+    if (!socket || !user?.username) return;
+
+    const syncMissingContacts = (usernames) => {
+      if (!Array.isArray(usernames)) return;
+      const missing = usernames.filter(
+        (uname) =>
+          typeof uname === "string" &&
+          uname.trim() &&
+          uname !== user.username &&
+          !usersRef.current.some((u) => u?.username === uname),
+      );
+      if (missing.length > 0) {
+        missing.forEach((uname) =>
+          upsertContact({ _id: uname, username: uname }),
+        );
+        refreshUsers();
       }
     };
 
-    fetchUsers();
+    const handleOnlineUsers = (list) => {
+      const normalized = Array.isArray(list)
+        ? list.filter((u) => typeof u === "string" && u.trim())
+        : [];
+      setOnlineUsers(normalized);
+      setTypingUser((prev) =>
+        prev && !normalized.includes(prev) ? null : prev,
+      );
+      syncMissingContacts(normalized);
+    };
+
+    const handleUserRegistered = (newUser) => {
+      upsertContact(newUser);
+    };
+
+    const handleSocketConnect = () => {
+      socket.emit("user_online", user.username);
+      if (hasConnectedOnceRef.current) {
+        refreshUsers();
+      }
+      hasConnectedOnceRef.current = true;
+    };
+
+    socket.on("online_users", handleOnlineUsers);
+    socket.on("user_registered", handleUserRegistered);
+    socket.on("connect", handleSocketConnect);
+
+    if (socket.connected) {
+      socket.emit("user_online", user.username);
+      hasConnectedOnceRef.current = true;
+    }
 
     return () => {
-      isMounted = false;
+      socket.off("online_users", handleOnlineUsers);
+      socket.off("user_registered", handleUserRegistered);
+      socket.off("connect", handleSocketConnect);
     };
-  }, [user.username]);
+  }, [user.username, socket, upsertContact, refreshUsers]);
 
   // Real-time socket listeners scoped to currentChat and current user
   useEffect(() => {
@@ -183,6 +318,14 @@ const Chat = ({ user, setUser, onLogout, onNavigateHome }) => {
 
       const peer =
         data.sender === user.username ? data.receiver : data.sender;
+
+      if (peer && peer !== user.username) {
+        const knownUser = usersRef.current.some((u) => u?.username === peer);
+        if (!knownUser) {
+          upsertContact({ _id: peer, username: peer });
+          refreshUsers();
+        }
+      }
 
       setLastMessages((prev) => ({
         ...prev,
@@ -257,7 +400,7 @@ const Chat = ({ user, setUser, onLogout, onNavigateHome }) => {
       socket.off("user_stop_typing");
       socket.off("messages_read");
     };
-  }, [currentChat, user.username, socket]);
+  }, [currentChat, user.username, socket, upsertContact, refreshUsers]);
 
   const fetchMessages = useCallback(
     async (receiver) => {
@@ -396,6 +539,7 @@ const Chat = ({ user, setUser, onLogout, onNavigateHome }) => {
       typingTimerRef.current = null;
     }
     if (socketRef.current) {
+      socketRef.current.emit("user_offline");
       socketRef.current.disconnect();
       socketRef.current = null;
     }
@@ -406,6 +550,8 @@ const Chat = ({ user, setUser, onLogout, onNavigateHome }) => {
       setUser(null);
     }
   }, [onLogout, setUser]);
+
+  const isPeerOnline = Boolean(currentChat && onlineUsers.includes(currentChat));
 
   return (
     <div
@@ -448,8 +594,16 @@ const Chat = ({ user, setUser, onLogout, onNavigateHome }) => {
             <div className='peer-avatar'>{avatarLetter(currentChat)}</div>
             <div className='peer-info'>
               <h5>{currentChat}</h5>
-              <p className='status-text'>
-                {typingUser === currentChat ? "Typing a message…" : "● Online"}
+              <p
+                className={`status-text${
+                  typingUser !== currentChat && !isPeerOnline ? " offline" : ""
+                }`}
+              >
+                {typingUser === currentChat
+                  ? "Typing a message…"
+                  : isPeerOnline
+                    ? "● Online"
+                    : "● Offline"}
               </p>
             </div>
             <button

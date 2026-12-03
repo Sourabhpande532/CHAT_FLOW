@@ -28,6 +28,8 @@ const io = new Server(server, {
   },
 });
 
+app.set("io", io);
+
 app.use(
   cors({
     origin: (origin, callback) => {
@@ -51,8 +53,63 @@ app.get("/", (req, res) => {
   res.send("Welcome to express routing library");
 });
 
+// Track active logged-in users by username -> Set of connected socket IDs
+const onlineUsers = new Map();
+
+const getOnlineUsernames = () => Array.from(onlineUsers.keys());
+
+const removeOnlineSocket = (socket) => {
+  const username = socket.data.username;
+  if (!username) return;
+  delete socket.data.username;
+
+  const sockets = onlineUsers.get(username);
+  if (!sockets) return;
+  sockets.delete(socket.id);
+  if (sockets.size === 0) {
+    onlineUsers.delete(username);
+    io.emit("online_users", getOnlineUsernames());
+  }
+};
+
+const addOnlineUser = (socket, rawUsername) => {
+  const username = typeof rawUsername === "string" ? rawUsername.trim() : "";
+  if (!username) return;
+
+  if (socket.data.username && socket.data.username !== username) {
+    removeOnlineSocket(socket);
+  }
+
+  socket.data.username = username;
+  let sockets = onlineUsers.get(username);
+  const wasOffline = !sockets || sockets.size === 0;
+  if (!sockets) {
+    sockets = new Set();
+    onlineUsers.set(username, sockets);
+  }
+  sockets.add(socket.id);
+
+  if (wasOffline) {
+    io.emit("online_users", getOnlineUsernames());
+  } else {
+    socket.emit("online_users", getOnlineUsernames());
+  }
+};
+
 // Socket.io logic
 io.on("connection", (socket) => {
+  socket.emit("online_users", getOnlineUsernames());
+
+  socket.on("user_online", (payload) => {
+    const username =
+      typeof payload === "string" ? payload : payload?.username;
+    addOnlineUser(socket, username);
+  });
+
+  socket.on("user_offline", () => {
+    removeOnlineSocket(socket);
+  });
+
   // Listen for send_message event from client
   socket.on("send_message", async (data) => {
     try {
@@ -111,7 +168,9 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("disconnect", () => {});
+  socket.on("disconnect", () => {
+    removeOnlineSocket(socket);
+  });
 });
 
 // Fetch messages list between two users
